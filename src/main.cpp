@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <SPI.h>
 #include <ACAN2515.h>
-#include "iso14229.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -52,67 +51,79 @@ extern "C" __attribute__((used, noinline)) void isotp_user_debug(const char *fmt
 }
 
 static void CANRecv(UDSTpISOTpC_t *tp) {
-  assert(tp);
-  CANMessage frame;
-  if (!can.receive(frame) || frame.rtr) {
-    return;
-  }
-
-  uint8_t len = frame.len;
-  if (len > 8) {
-    Serial.println("CAN packet too long, truncating");
-    len = 8;
-  }
-
-  UDS_LOGI(__FILE__, "can recv\n");
-  if (frame.id == tp->phys_sa) {
-    UDS_LOGI(__FILE__, "phys frame received\n");
-    isotp_on_can_message(&tp->phys_link, frame.data, len);
-  } else if (frame.id == tp->func_sa) {
-    if (ISOTP_RECEIVE_STATUS_IDLE != tp->phys_link.receive_status) {
-      UDS_LOGI(__FILE__, "func frame received but cannot process because link is not idle");
-      return;
+    assert(tp);
+    CANMessage frame;
+    if (!can.receive(frame) || frame.rtr) {
+        return;
     }
-    isotp_on_can_message(&tp->func_link, frame.data, len);
-  }
+
+    uint8_t len = frame.len;
+    if (len > 8) {
+        Serial.println("CAN packet too long, truncating");
+        len = 8;
+    }
+
+    UDS_LOGI(__FILE__, "can recv\n");
+    if (frame.id == tp->phys_sa) {
+        UDS_LOGI(__FILE__, "phys frame received\n");
+        isotp_on_can_message(&tp->phys_link, frame.data, len);
+    } else if (frame.id == tp->func_sa) {
+        if (ISOTP_RECEIVE_STATUS_IDLE != tp->phys_link.receive_status) {
+        UDS_LOGI(__FILE__, "func frame received but cannot process because link is not idle");
+        return;
+        }
+        isotp_on_can_message(&tp->func_link, frame.data, len);
+    }
 }
 
 static UDSErr_t fn(UDSServer_t *srv, UDSEvent_t ev, void *arg) {
-  (void)srv;
-  Serial.print("Got event ");
-  Serial.print(ev);
-  Serial.print(", (");
-  Serial.print(UDSEventToStr(ev));
-  Serial.println(")");
+    (void)srv;
+    Serial.print("Got event ");
+    Serial.print(ev);
+    Serial.print(", (");
+    Serial.print(UDSEventToStr(ev));
+    Serial.println(")");
 
-  switch (ev) {
-  case UDS_EVT_Err: {
-    UDSErr_t *p_err = (UDSErr_t *)arg;
-    Serial.print("Err: ");
-    Serial.println(*p_err);
-    break;
-  }
+    switch (ev) {
+    case UDS_EVT_Err: {
+        UDSErr_t *p_err = (UDSErr_t *)arg;
+        Serial.print("Err: ");
+        Serial.println(*p_err);
+        break;
+    }
 
-  case UDS_EVT_EcuReset:
-    Serial.println("EcuReset");
-    return UDS_OK;
+    case UDS_EVT_DiagSessCtrl:
+        return UDS_OK;
 
-  case UDS_EVT_DoScheduledReset:
-    Serial.flush();
-    rp2040.reboot();  // works on RP2040 and RP2350 (ARM or RISC-V)
-    return UDS_OK;
+    case UDS_EVT_EcuReset:
+        Serial.println("EcuReset");
+        return UDS_OK;
 
-  default:
-    Serial.printf("Unhandled event %s (%d)\n", UDSEventToStr(ev), ev);
+    case UDS_EVT_DoScheduledReset:
+        Serial.flush();
+        rp2040.reboot();  // works on RP2040 and RP2350 (ARM or RISC-V)
+        return UDS_OK;
+    
+    case UDS_EVT_ReadDataByIdent: {
+        UDSRDBIArgs_t *r = (UDSRDBIArgs_t *)arg;
+        switch (r->dataId) {
+            case 0xF18C:                                    // ECUSerialNumberDataIdentifier
+                return (UDSErr_t)r->copy(srv, "AAAABBBBCCCCDDDD", 16);
+            default:
+                return UDS_NRC_RequestOutOfRange;             // NRC 0x31
+        }
+    }
+
+    default:
+        Serial.printf("Unhandled event %s (%d)\n", UDSEventToStr(ev), ev);
+        return UDS_NRC_ServiceNotSupported;
+    }
     return UDS_NRC_ServiceNotSupported;
-  }
-  return UDS_NRC_ServiceNotSupported;
 }
 
 void setup() {
     Serial.begin(9600);
     while(!Serial) delay(10);
-
     
     UDSErr_t err = UDSServerInit(&srv);
     if (UDS_OK != err) {
@@ -130,7 +141,7 @@ void setup() {
 
     srv.tp = &tp.hdl;
     srv.fn = fn;
-    // Pin setup must happen inside setup(), not at file scope.
+    
     SPI1.setSCK(CAN_SCK_PIN);
     SPI1.setTX(CAN_MOSI_PIN);
     SPI1.setRX(CAN_MISO_PIN);
@@ -147,6 +158,6 @@ void setup() {
 }
 
 void loop() {
-  UDSServerPoll(&srv);
-  CANRecv(&tp);
+    UDSServerPoll(&srv);
+    CANRecv(&tp);
 }
