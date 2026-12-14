@@ -1,147 +1,106 @@
 #include <Arduino.h>
 #include <SPI.h>
+#include <Wire.h>
 #include <ACAN2515.h>
-#include <assert.h>
-#include <stdarg.h>
 #include <stdint.h>
-#include <string.h>
 #include <pico/unique_id.h>
 #include <pico/time.h>
 #include <pico/sha256.h>
-#include <rp2350_bootloader.h>
-#include "Settings/Settings.h"
+#include "rp2350_bootloader.h"
+#include "UDS/UDS.h"
+#include "BootloaderSettings/BootloaderSettings.h"
 #include "Flash/Flash.h"
-#include <iso14229.h>
 
-Settings settings(ID, NAME);
+static_assert(ID >= BASE_ID && ID < BASE_ID + MAX_DEVICES, "ID in platformio.ini must be 0x2000-0x200F");
+static_assert(sizeof(NAME) - 1 <= BootloaderSettings::NAME_LENGTH, "NAME in platformio.ini must be at most 16 characters");
+
+BootloaderSettings bootloaderSettings(ID, NAME);
+ACAN2515 can(CAN_CS, SPI1, CAN_INT);
 Flash flash;
 
-ACAN2515 can(CAN_CS, SPI1, CAN_INT);
+// After boot the bootloader listens this long. If a tester shows up (canflash.py -r)
+// it stays; otherwise it starts the application, if there is a valid one.
+static constexpr uint32_t BOOT_WINDOW_MS = 500;
 
-static UDSServer_t srv;
-static UDSTpISOTpC_t tp;
+static uint32_t windowStart = 0;
+static bool stayInBootloader = false;
 
-extern "C" __attribute__((used)) uint32_t isotp_user_get_us(void) { return micros(); }
-
-extern "C" __attribute__((used)) int isotp_user_send_can(uint32_t arb_id, const uint8_t *data, const uint8_t size, void *ud) {
-  (void)ud;
-  if (size > 8) {
-    return ISOTP_RET_ERROR;
-  }
-
-  CANMessage frame;
-  frame.id  = arb_id;
-  frame.ext = (arb_id > 0x7FF);
-  frame.len = size;
-  memcpy(frame.data, data, size);
-
-  // ACAN2515 queues frames instead of blocking. If the queue is full,
-  // wait briefly for the ISR to drain it rather than dropping the frame.
-  const uint32_t start = millis();
-  while (!can.tryToSend(frame)) {
-    if (millis() - start > 10) {
-      return ISOTP_RET_ERROR;  // bus stuck (no ACK / bus-off)
+// A tester is here: TesterPresent sent to everyone, or anything sent to this node.
+static bool isTesterFrame(const CANMessage &m) {
+    if (m.id == bootloaderSettings.getId()) {
+        return true;
     }
-  }
-  return ISOTP_RET_OK;
+    return m.id == FUNC_ID && m.len >= 2 && (m.data[0] >> 4) == 0 && m.data[1] == 0x3E;
 }
 
-extern "C" __attribute__((used, noinline)) void isotp_user_debug(const char *fmt, ...) {
-  (void)fmt;
+// The SSD1306 keeps its picture through an MCU reset (no reset pin is wired),
+// so clear its memory and switch the panel off. The application's
+// display.begin() switches it on again. Does nothing if no display answers.
+static void resetDisplay() {
+    Wire.setSDA(OLED_SDA_PIN);
+    Wire.setSCL(OLED_SCL_PIN);
+    Wire.setClock(400000);
+    Wire.begin();
+
+    auto command = [](std::initializer_list<uint8_t> bytes) {
+        Wire.beginTransmission(OLED_ADDR);
+        Wire.write(0x00);                       // control byte: commands follow
+        for (uint8_t b : bytes) {
+            Wire.write(b);
+        }
+        return Wire.endTransmission() == 0;
+    };
+
+    // Horizontal addressing over the whole 128x64 screen, then write zeros.
+    if (!command({0x20, 0x00, 0x21, 0, 127, 0x22, 0, 7})) {
+        Wire.end();
+        return;                                 // no display
+    }
+    for (int i = 0; i < 128 * 64 / 8; i += 16) {
+        Wire.beginTransmission(OLED_ADDR);
+        Wire.write(0x40);                       // control byte: display data follows
+        for (int j = 0; j < 16; j++) {
+            Wire.write(0x00);
+        }
+        Wire.endTransmission();
+    }
+    command({0xAE});                            // display off
+    Wire.end();
 }
 
-static void CANRecv(UDSTpISOTpC_t *tp) {
-    assert(tp);
-    CANMessage frame;
-    if (!can.receive(frame) || frame.rtr) {
+static bool applicationValid() {
+    const uint32_t size = bootloaderSettings.getApplicationSize();
+    const BootloaderSettings::SHA256 sha = bootloaderSettings.getApplicationSHA256();
+    if (size == 0 || !Flash::sha256Matches(APP_BASE, size, sha.data())) {
+        return false;
+    }
+
+    // Sanity check the vector table: stack pointer in SRAM, reset handler in the image.
+    const uint32_t *vt = (const uint32_t *)(APP_BASE + APP_VECTOR_OFFSET);
+    const uint32_t sp = vt[0], pc = vt[1] & ~1u;
+    return sp > 0x20000000 && sp <= 0x20082000 && pc >= APP_BASE && pc < APP_BASE + size;
+}
+
+static void startApplication() {
+    if (!applicationValid()) {
+        Serial.println("No valid application, staying in bootloader");
+        stayInBootloader = true;
         return;
     }
-
-    uint8_t len = frame.len;
-    if (len > 8) {
-        Serial.println("CAN packet too long, truncating");
-        len = 8;
-    }
-
-    UDS_LOGI(__FILE__, "can recv\n");
-    if (frame.id == tp->phys_sa) {
-        UDS_LOGI(__FILE__, "phys frame received\n");
-        isotp_on_can_message(&tp->phys_link, frame.data, len);
-    } else if (frame.id == tp->func_sa) {
-        if (ISOTP_RECEIVE_STATUS_IDLE != tp->phys_link.receive_status) {
-        UDS_LOGI(__FILE__, "func frame received but cannot process because link is not idle");
-        return;
-        }
-        isotp_on_can_message(&tp->func_link, frame.data, len);
-    }
-}
-
-static UDSErr_t fn(UDSServer_t *srv, UDSEvent_t ev, void *arg) {
-    (void)srv;
-    Serial.print("Got event ");
-    Serial.print(ev);
-    Serial.print(", (");
-    Serial.print(UDSEventToStr(ev));
-    Serial.println(")");
-
-    switch (ev) {
-    case UDS_EVT_Err: {
-        UDSErr_t *p_err = (UDSErr_t *)arg;
-        Serial.print("Err: ");
-        Serial.println(*p_err);
-        break;
-    }
-
-    case UDS_EVT_DiagSessCtrl:
-        return UDS_OK;
-
-    case UDS_EVT_EcuReset:
-        Serial.println("EcuReset");
-        return UDS_OK;
-
-    case UDS_EVT_DoScheduledReset:
-        Serial.flush();
-        rp2040.reboot();  // works on RP2040 and RP2350 (ARM or RISC-V)
-        return UDS_OK;
-    
-    case UDS_EVT_ReadDataByIdent: {
-        UDSRDBIArgs_t *r = (UDSRDBIArgs_t *)arg;
-        switch (r->dataId) {
-            case 0xF18C:                                    // ECUSerialNumberDataIdentifier
-                return (UDSErr_t)r->copy(srv, "AAAABBBBCCCCDDDD", 16);
-            default:
-                return UDS_NRC_RequestOutOfRange;             // NRC 0x31
-        }
-    }
-
-    default:
-        Serial.printf("Unhandled event %s (%d)\n", UDSEventToStr(ev), ev);
-        return UDS_NRC_ServiceNotSupported;
-    }
-    return UDS_NRC_ServiceNotSupported;
+    Serial.println("Starting application");
+    Serial.flush();
+    can.end();
+    SPI1.end();
+    jumpTo(APP_BASE + APP_VECTOR_OFFSET);
 }
 
 void setup() {
     Serial.begin(9600);
-    while(!Serial) delay(10);
-    
-    UDSErr_t err = UDSServerInit(&srv);
-    if (UDS_OK != err) {
-        Serial.print("UDSServerInit failed with err: ");
-        Serial.println(UDSErrToStr(err));
-        while (1);
-    }
 
-    err = UDSServerTpISOTpCInit(&tp, 0x7E0, 0x7E8, 0x7DF);
-    if (UDS_OK != err) {
-        Serial.print("UDSServerTpISOTpCInit failed with err: ");
-        Serial.println(UDSErrToStr(err));
-        while (1);
-    }
+    resetDisplay();
 
-    srv.tp = &tp.hdl;
-    srv.fn = fn;
-    
+    bootloaderSettings.begin();
+
     SPI1.setSCK(CAN_SCK_PIN);
     SPI1.setTX(CAN_MOSI_PIN);
     SPI1.setRX(CAN_MISO_PIN);
@@ -154,10 +113,23 @@ void setup() {
         Serial.println(errorCode, HEX);
     }
 
-    settings.begin();
+    uds_server_init(can, bootloaderSettings);
+    windowStart = millis();
 }
 
 void loop() {
+    CANMessage msg;
+    while(can.receive(msg)) {
+        if (!stayInBootloader && isTesterFrame(msg)) {
+            stayInBootloader = true;
+            Serial.println("Tester present, staying in bootloader");
+        }
+        isotp_recv(&tp, msg);
+    }
+
     UDSServerPoll(&srv);
-    CANRecv(&tp);
+
+    if (!stayInBootloader && millis() - windowStart >= BOOT_WINDOW_MS) {
+        startApplication();
+    }
 }
