@@ -1,4 +1,5 @@
 # RP2350 CAN bootloader
+<img width="2560" height="600" alt="bootloader-banner" src="https://github.com/user-attachments/assets/34cae4a3-28a9-4144-85f9-ab80b82cbedd" />
 
 CAN bootloader using UDS (ISO 14229-1) on ISO-TP for the Colorado State FSAE RP2350 module.
 
