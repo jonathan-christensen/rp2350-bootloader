@@ -6,130 +6,96 @@
 #include <pico/unique_id.h>
 #include <pico/time.h>
 #include <pico/sha256.h>
+#include "constants.h"
 #include "rp2350_bootloader.h"
 #include "UDS/UDS.h"
 #include "BootloaderSettings/BootloaderSettings.h"
-#include "Flash/Flash.h"
+#include "RequestDownload/RequestDownload.h"
+#include "Application/Application.h"
 
-static_assert(ID >= BASE_ID && ID < BASE_ID + MAX_DEVICES, "ID in platformio.ini must be 0x2000-0x200F");
-static_assert(sizeof(NAME) - 1 <= BootloaderSettings::NAME_LENGTH, "NAME in platformio.ini must be at most 16 characters");
+static_assert(NODE_ID < UDS_MAX_DEVICES, "NODE_ID must be 0-15");
+static_assert(sizeof(NODE_NAME) <= BootloaderSettings::NAME_LENGTH, "NODE_NAME must be at most 31 characters");
+static_assert(CAN_BITRATE > 0 && CAN_BITRATE <= 1000000, "CAN_BITRATE must be at most 1000000");
 
-BootloaderSettings bootloaderSettings(ID, NAME);
+BootloaderSettings bootloaderSettings;
 ACAN2515 can(CAN_CS, SPI1, CAN_INT);
-Flash flash;
+RequestDownload requestDownload(bootloaderSettings);
 
-// After boot the bootloader listens this long. If a tester shows up (canflash.py -r)
-// it stays; otherwise it starts the application, if there is a valid one.
-static constexpr uint32_t BOOT_WINDOW_MS = 500;
+static bool programming = false;
+static uint32_t lastLedTime = 0;
 
-static uint32_t windowStart = 0;
-static bool stayInBootloader = false;
-
-// A tester is here: TesterPresent sent to everyone, or anything sent to this node.
-static bool isTesterFrame(const CANMessage &m) {
-    if (m.id == bootloaderSettings.getId()) {
-        return true;
-    }
-    return m.id == FUNC_ID && m.len >= 2 && (m.data[0] >> 4) == 0 && m.data[1] == 0x3E;
+UDSErr_t uds_user_event(UDSServer_t *srv, UDSEvent_t ev, void *arg) {
+    return requestDownload.handle(srv, ev, arg);
 }
 
-// The SSD1306 keeps its picture through an MCU reset (no reset pin is wired),
-// so clear its memory and switch the panel off. The application's
-// display.begin() switches it on again. Does nothing if no display answers.
-static void resetDisplay() {
-    Wire.setSDA(OLED_SDA_PIN);
-    Wire.setSCL(OLED_SCL_PIN);
-    Wire.setClock(400000);
-    Wire.begin();
+// Listens for recovery mode for BOOT_WINDOW_MS
+static bool testerPresent() {
+    const uint32_t start = millis();
+    while (millis() - start < BOOT_WINDOW_MS) {
+        uds_server_poll();
 
-    auto command = [](std::initializer_list<uint8_t> bytes) {
-        Wire.beginTransmission(OLED_ADDR);
-        Wire.write(0x00);                       // control byte: commands follow
-        for (uint8_t b : bytes) {
-            Wire.write(b);
+        CANMessage msg;
+        if (!can.receive(msg)) {
+            continue;
         }
-        return Wire.endTransmission() == 0;
-    };
 
-    // Horizontal addressing over the whole 128x64 screen, then write zeros.
-    if (!command({0x20, 0x00, 0x21, 0, 127, 0x22, 0, 7})) {
-        Wire.end();
-        return;                                 // no display
-    }
-    for (int i = 0; i < 128 * 64 / 8; i += 16) {
-        Wire.beginTransmission(OLED_ADDR);
-        Wire.write(0x40);                       // control byte: display data follows
-        for (int j = 0; j < 16; j++) {
-            Wire.write(0x00);
+        isotp_recv(msg);
+        if (uds_is_tester_frame(msg)) {
+            return true;
         }
-        Wire.endTransmission();
     }
-    command({0xAE});                            // display off
-    Wire.end();
-}
-
-static bool applicationValid() {
-    const uint32_t size = bootloaderSettings.getApplicationSize();
-    const BootloaderSettings::SHA256 sha = bootloaderSettings.getApplicationSHA256();
-    if (size == 0 || !Flash::sha256Matches(APP_BASE, size, sha.data())) {
-        return false;
-    }
-
-    // Sanity check the vector table: stack pointer in SRAM, reset handler in the image.
-    const uint32_t *vt = (const uint32_t *)(APP_BASE + APP_VECTOR_OFFSET);
-    const uint32_t sp = vt[0], pc = vt[1] & ~1u;
-    return sp > 0x20000000 && sp <= 0x20082000 && pc >= APP_BASE && pc < APP_BASE + size;
-}
-
-static void startApplication() {
-    if (!applicationValid()) {
-        Serial.println("No valid application, staying in bootloader");
-        stayInBootloader = true;
-        return;
-    }
-    Serial.println("Starting application");
-    Serial.flush();
-    can.end();
-    SPI1.end();
-    jumpTo(APP_BASE + APP_VECTOR_OFFSET);
+    return false;
 }
 
 void setup() {
     Serial.begin(9600);
+    pinMode(LED_BUILTIN, OUTPUT);
 
-    resetDisplay();
-
-    bootloaderSettings.begin();
+    bootloaderSettings.begin(NODE_ID, NODE_NAME, CAN_BITRATE);
 
     SPI1.setSCK(CAN_SCK_PIN);
     SPI1.setTX(CAN_MOSI_PIN);
     SPI1.setRX(CAN_MISO_PIN);
     SPI1.begin();
 
-    ACAN2515Settings canSettings(QUARTZ_FREQUENCY, CAN_BITRATE);
+    ACAN2515Settings canSettings(QUARTZ_FREQUENCY, bootloaderSettings.getBitrate());
     const uint16_t errorCode = can.begin(canSettings, [] { can.isr(); });
     if (errorCode != 0) {
         Serial.print("CAN init error 0x");
         Serial.println(errorCode, HEX);
     }
 
+    bootloader_mode = true;
     uds_server_init(can, bootloaderSettings);
-    windowStart = millis();
+
+    bool watchdogReset = rp2040.getResetReason() == RP2040::WDT_RESET;
+
+    if (bootloaderSettings.isRecovery()) {
+        bootloaderSettings.setRecovery(false);
+    } else if (!watchdogReset && !testerPresent()) {
+        startApplication(bootloaderSettings, can);
+    }
 }
 
 void loop() {
     CANMessage msg;
-    while(can.receive(msg)) {
-        if (!stayInBootloader && isTesterFrame(msg)) {
-            stayInBootloader = true;
-            Serial.println("Tester present, staying in bootloader");
-        }
-        isotp_recv(&tp, msg);
+    while (can.receive(msg)) {
+        isotp_recv(msg);
     }
 
-    UDSServerPoll(&srv);
+    uds_server_poll();
+    requestDownload.update();
 
-    if (!stayInBootloader && millis() - windowStart >= BOOT_WINDOW_MS) {
-        startApplication();
+    if (millis() - lastLedTime >= LED_PERIOD_MS) {
+        lastLedTime = millis();
+        digitalWrite(LED_BUILTIN, !digitalRead(LED_BUILTIN));
+    }
+
+    // ISO 14229-1: back in defaultSession, by request or timeout, restarts the application.
+    if (uds_session_type() == UDS_LEV_DS_PRGS) {
+        programming = true;
+    } else if (programming && uds_session_type() == UDS_LEV_DS_DS) {
+        programming = false;
+        startApplication(bootloaderSettings, can);
     }
 }

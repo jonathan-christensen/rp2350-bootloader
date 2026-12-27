@@ -1,17 +1,9 @@
 #pragma once
+#include <cstdint>
 
-#define CAN_SCK_PIN  10
-#define CAN_MOSI_PIN 11
-#define CAN_MISO_PIN 12
-#define CAN_CS       9
-#define CAN_INT      8
+const uint32_t NODE_ID = 0;
+const char NODE_NAME[] = "NODE_0";
+const uint32_t CAN_BITRATE = 1000000;
 
-// SSD1306 128x64 OLED used by the application (I2C0 = Wire). The bootloader blanks it.
-#define OLED_SDA_PIN 0
-#define OLED_SCL_PIN 1
-#define OLED_ADDR    0x3C
-
-#define QUARTZ_FREQUENCY 16UL * 1000UL * 1000UL
-#define CAN_BITRATE      1000000
-
-#define WATCHDOG_TIMER_MS 3000
+const uint32_t BOOT_WINDOW_MS = 250;
+const uint32_t LED_PERIOD_MS = 500;
